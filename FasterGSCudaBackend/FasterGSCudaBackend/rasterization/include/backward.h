@@ -7,7 +7,11 @@ namespace faster_gs::rasterization {
 
     void backward(
         const float* grad_image,
+        const float* grad_normals,
+        const float* grad_invdepth,
         const float* image,
+        const float* normals_image,
+        const float* invdepth_image,
         const float3* means,
         const float3* scales,
         const float4* rotations,
@@ -28,6 +32,8 @@ namespace faster_gs::rasterization {
         float3* grad_sh_coefficients_rest,
         float2* grad_mean2d_helper,
         float* grad_conic_helper,
+        float3* grad_normal_helper,
+        float* grad_invdepth_helper,
         float* densification_info,
         const int n_primitives,
         const int n_instances,

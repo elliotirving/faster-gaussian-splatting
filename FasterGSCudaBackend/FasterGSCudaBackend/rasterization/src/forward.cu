@@ -7,6 +7,18 @@
 #include <cub/cub.cuh>
 #include <functional>
 
+namespace {
+    __global__ void set_radii_from_touched_tiles(
+        const uint* __restrict__ n_touched_tiles,
+        int* __restrict__ radii,
+        int n_primitives)
+    {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= n_primitives) return;
+        radii[idx] = n_touched_tiles[idx] > 0 ? 1 : 0;
+    }
+}
+
 // sorting is done separately for depth and tile as proposed in https://github.com/m-schuetz/Splatshop
 std::tuple<int, int, int> faster_gs::rasterization::forward(
     std::function<char* (size_t)> resize_primitive_buffers,
@@ -23,6 +35,12 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
     const float3* cam_position,
     const float3* bg_color,
     float* image,
+    float* normals_image,
+    float* invdepth_image,
+    int* main_gaussian_ids,
+    int* n_contrib_image,
+    float2* out_mean2d,
+    int* radii,
     const int n_primitives,
     const int active_sh_bases,
     const int total_sh_bases,
@@ -52,8 +70,20 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
             memset_stream_initialized = true;
         }
         cudaMemsetAsync(tile_buffers.instance_ranges, 0, sizeof(uint2) * n_tiles, memset_stream);
+        cudaMemsetAsync(tile_buffers.color_image, 0, sizeof(float) * 3 * n_tiles * config::block_size_blend, memset_stream);
+        cudaMemsetAsync(tile_buffers.normals_image, 0, sizeof(float) * 3 * n_tiles * config::block_size_blend, memset_stream);
+        cudaMemsetAsync(tile_buffers.invdepth_image, 0, sizeof(float) * n_tiles * config::block_size_blend, memset_stream);
+        cudaMemsetAsync(tile_buffers.n_contrib, 0, sizeof(uint) * n_tiles * config::block_size_blend, memset_stream);
+        cudaMemsetAsync(tile_buffers.main_gaussian_ids, 0xFF, sizeof(int) * 2 * n_tiles * config::block_size_blend, memset_stream);
     }
-    else cudaMemset(tile_buffers.instance_ranges, 0, sizeof(uint2) * n_tiles);
+    else {
+        cudaMemset(tile_buffers.instance_ranges, 0, sizeof(uint2) * n_tiles);
+        cudaMemset(tile_buffers.color_image, 0, sizeof(float) * 3 * n_tiles * config::block_size_blend);
+        cudaMemset(tile_buffers.normals_image, 0, sizeof(float) * 3 * n_tiles * config::block_size_blend);
+        cudaMemset(tile_buffers.invdepth_image, 0, sizeof(float) * n_tiles * config::block_size_blend);
+        cudaMemset(tile_buffers.n_contrib, 0, sizeof(uint) * n_tiles * config::block_size_blend);
+        cudaMemset(tile_buffers.main_gaussian_ids, 0xFF, sizeof(int) * 2 * n_tiles * config::block_size_blend);
+    }
 
     char* primitive_buffers_blob = resize_primitive_buffers(required<PrimitiveBuffers>(n_primitives));
     PrimitiveBuffers primitive_buffers = PrimitiveBuffers::from_blob(primitive_buffers_blob, n_primitives);
@@ -75,6 +105,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
         primitive_buffers.n_touched_tiles,
         primitive_buffers.screen_bounds,
         primitive_buffers.mean2d,
+        primitive_buffers.depth,
+        primitive_buffers.normal,
         primitive_buffers.conic_opacity,
         primitive_buffers.color,
         primitive_buffers.n_visible_primitives,
@@ -140,6 +172,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
         block, \
         bg_color, \
         image, \
+        normals_image, \
+        invdepth_image, \
         memset_stream, \
         n_visible_primitives, \
         n_instances, \
@@ -147,11 +181,54 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
         end_bit, \
         width, \
         height, \
+        main_gaussian_ids, \
+        reinterpret_cast<uint*>(n_contrib_image), \
         n_buckets, \
         instance_primitive_indices_selector
     if (end_bit <= 16) diff_rasterize<ushort>(DIFF_RASTERIZE_ARGS);
     else diff_rasterize<uint>(DIFF_RASTERIZE_ARGS);
     #undef DIFF_RASTERIZE_ARGS
+
+    if (out_mean2d != nullptr) {
+        cudaMemcpy(
+            out_mean2d,
+            primitive_buffers.mean2d,
+            sizeof(float2) * static_cast<size_t>(n_primitives),
+            cudaMemcpyDeviceToDevice
+        );
+    }
+    const size_t n_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (image != nullptr) {
+        cudaMemcpy(
+            image,
+            tile_buffers.color_image,
+            sizeof(float) * 3 * n_pixels,
+            cudaMemcpyDeviceToDevice
+        );
+    }
+    if (normals_image != nullptr) {
+        cudaMemcpy(
+            normals_image,
+            tile_buffers.normals_image,
+            sizeof(float) * 3 * n_pixels,
+            cudaMemcpyDeviceToDevice
+        );
+    }
+    if (invdepth_image != nullptr) {
+        cudaMemcpy(
+            invdepth_image,
+            tile_buffers.invdepth_image,
+            sizeof(float) * n_pixels,
+            cudaMemcpyDeviceToDevice
+        );
+    }
+    if (radii != nullptr) {
+        set_radii_from_touched_tiles<<<div_round_up(n_primitives, 256), 256>>>(
+            primitive_buffers.n_touched_tiles,
+            radii,
+            n_primitives
+        );
+    }
 
     return {n_instances, n_buckets, instance_primitive_indices_selector};
 }
@@ -166,6 +243,8 @@ void faster_gs::rasterization::diff_rasterize(
     const dim3& block,
     const float3* bg_color,
     float* image,
+    float* normals_image,
+    float* invdepth_image,
     const cudaStream_t memset_stream,
     const int n_visible_primitives,
     const int n_instances,
@@ -173,6 +252,8 @@ void faster_gs::rasterization::diff_rasterize(
     const int end_bit,
     const int width,
     const int height,
+    int* main_gaussian_ids,
+    uint* n_contrib_image,
     int& n_buckets,
     int& instance_primitive_indices_selector)
 {
@@ -243,13 +324,20 @@ void faster_gs::rasterization::diff_rasterize(
         primitive_buffers.mean2d,
         primitive_buffers.conic_opacity,
         primitive_buffers.color,
+        primitive_buffers.depth,
+        primitive_buffers.normal,
         bg_color,
-        image,
+        tile_buffers.color_image,
+        tile_buffers.normals_image,
+        tile_buffers.invdepth_image,
         tile_buffers.final_transmittances,
+        n_contrib_image != nullptr ? n_contrib_image : tile_buffers.n_contrib,
+        main_gaussian_ids != nullptr ? main_gaussian_ids : tile_buffers.main_gaussian_ids,
         tile_buffers.max_n_processed,
         tile_buffers.n_processed,
         bucket_buffers.tile_index,
         bucket_buffers.color_transmittance,
+        bucket_buffers.normal_invdepth,
         width,
         height,
         grid.x

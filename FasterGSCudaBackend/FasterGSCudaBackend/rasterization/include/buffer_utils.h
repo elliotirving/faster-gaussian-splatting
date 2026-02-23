@@ -51,6 +51,8 @@ namespace faster_gs::rasterization {
         uint* offset;
         ushort4* screen_bounds;
         float2* mean2d;
+        float* depth;
+        float3* normal;
         float4* conic_opacity;
         float3* color;
         uint* n_visible_primitives;
@@ -72,6 +74,8 @@ namespace faster_gs::rasterization {
             obtain(blob, buffers.offset, n_primitives);
             obtain(blob, buffers.screen_bounds, n_primitives);
             obtain(blob, buffers.mean2d, n_primitives);
+            obtain(blob, buffers.depth, n_primitives);
+            obtain(blob, buffers.normal, n_primitives);
             obtain(blob, buffers.conic_opacity, n_primitives);
             obtain(blob, buffers.color, n_primitives);
             cub::DeviceScan::ExclusiveSum(
@@ -127,7 +131,12 @@ namespace faster_gs::rasterization {
         size_t cub_workspace_size;
         char* cub_workspace;
         uint2* instance_ranges;
+        float* color_image;
         float* final_transmittances;
+        float* normals_image;
+        float* invdepth_image;
+        uint* n_contrib;
+        int* main_gaussian_ids;
         uint* n_buckets;
         uint* buckets_offset;
         uint* max_n_processed;
@@ -136,12 +145,16 @@ namespace faster_gs::rasterization {
         static TileBuffers from_blob(char*& blob, int n_tiles) {
             TileBuffers buffers;
             obtain(blob, buffers.instance_ranges, n_tiles);
+            obtain(blob, buffers.color_image, 3 * n_tiles * config::block_size_blend);
             obtain(blob, buffers.final_transmittances, n_tiles * config::block_size_blend);
+            obtain(blob, buffers.normals_image, 3 * n_tiles * config::block_size_blend);
+            obtain(blob, buffers.invdepth_image, n_tiles * config::block_size_blend);
+            obtain(blob, buffers.n_contrib, n_tiles * config::block_size_blend);
+            obtain(blob, buffers.main_gaussian_ids, 2 * n_tiles * config::block_size_blend);
             obtain(blob, buffers.n_buckets, n_tiles);
             obtain(blob, buffers.buckets_offset, n_tiles);
             obtain(blob, buffers.max_n_processed, n_tiles);
             obtain(blob, buffers.n_processed, n_tiles * config::block_size_blend);
-            obtain(blob, buffers.final_transmittances, n_tiles * config::block_size_blend);
             cub::DeviceScan::InclusiveSum(
                 nullptr, buffers.cub_workspace_size,
                 buffers.n_buckets, buffers.buckets_offset,
@@ -155,11 +168,13 @@ namespace faster_gs::rasterization {
     struct BucketBuffers {
         uint* tile_index;
         float4* color_transmittance;
+        float4* normal_invdepth;
 
         static BucketBuffers from_blob(char*& blob, int n_buckets) {
             BucketBuffers buffers;
             obtain(blob, buffers.tile_index, n_buckets * config::block_size_blend);
             obtain(blob, buffers.color_transmittance, n_buckets * config::block_size_blend);
+            obtain(blob, buffers.normal_invdepth, n_buckets * config::block_size_blend);
             return buffers;
         }
     };

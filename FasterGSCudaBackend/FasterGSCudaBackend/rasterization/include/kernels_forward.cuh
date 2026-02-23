@@ -25,6 +25,8 @@ namespace faster_gs::rasterization::kernels::forward {
         uint* __restrict__ primitive_n_touched_tiles,
         ushort4* __restrict__ primitive_screen_bounds,
         float2* __restrict__ primitive_mean2d,
+        float* __restrict__ primitive_depth,
+        float3* __restrict__ primitive_normal,
         float4* __restrict__ primitive_conic_opacity,
         float3* __restrict__ primitive_color,
         uint* __restrict__ n_visible_primitives,
@@ -159,6 +161,16 @@ namespace faster_gs::rasterization::kernels::forward {
             y * focal_y + center_y
         );
 
+        // world-space normal from smallest (log) scale axis
+        float3 normal_local = make_float3(1.0f, 0.0f, 0.0f);
+        if (raw_scale.y < raw_scale.x && raw_scale.y <= raw_scale.z) normal_local = make_float3(0.0f, 1.0f, 0.0f);
+        else if (raw_scale.z < raw_scale.x && raw_scale.z < raw_scale.y) normal_local = make_float3(0.0f, 0.0f, 1.0f);
+        const float3 normal = make_float3(
+            R.m11 * normal_local.x + R.m21 * normal_local.y + R.m31 * normal_local.z,
+            R.m12 * normal_local.x + R.m22 * normal_local.y + R.m32 * normal_local.z,
+            R.m13 * normal_local.x + R.m23 * normal_local.y + R.m33 * normal_local.z
+        );
+
         // compute bounds
         const float power_threshold = config::original_opacity_interpretation ? logf(opacity * config::min_alpha_threshold_rcp) : config::max_power_threshold;
         const float cutoff_factor = 2.0f * power_threshold;
@@ -194,6 +206,8 @@ namespace faster_gs::rasterization::kernels::forward {
             static_cast<ushort>(screen_bounds.w)
         );
         primitive_mean2d[primitive_idx] = mean2d;
+        primitive_depth[primitive_idx] = depth;
+        primitive_normal[primitive_idx] = normal;
         primitive_conic_opacity[primitive_idx] = make_float4(conic, opacity);
         const float3 color = convert_sh_to_color(
             sh_coefficients_0, sh_coefficients_rest,
@@ -367,13 +381,20 @@ namespace faster_gs::rasterization::kernels::forward {
         const float2* __restrict__ primitive_mean2d,
         const float4* __restrict__ primitive_conic_opacity,
         const float3* __restrict__ primitive_color,
+        const float* __restrict__ primitive_depth,
+        const float3* __restrict__ primitive_normal,
         const float3* __restrict__ bg_color,
         float* __restrict__ image,
+        float* __restrict__ normals_image,
+        float* __restrict__ invdepth_image,
         float* __restrict__ tile_final_transmittances,
+        uint* __restrict__ tile_n_contrib,
+        int* __restrict__ tile_main_gaussian_ids,
         uint* __restrict__ tile_max_n_processed,
         uint* __restrict__ tile_n_processed,
         uint* __restrict__ bucket_tile_index,
         float4* __restrict__ bucket_color_transmittance,
+        float4* __restrict__ bucket_normal_invdepth,
         const uint width,
         const uint height,
         const uint grid_width)
@@ -399,21 +420,34 @@ namespace faster_gs::rasterization::kernels::forward {
         __shared__ float2 collected_mean2d[config::block_size_blend];
         __shared__ float4 collected_conic_opacity[config::block_size_blend];
         __shared__ float3 collected_color[config::block_size_blend];
+        __shared__ float collected_depth[config::block_size_blend];
+        __shared__ float3 collected_normal[config::block_size_blend];
+        __shared__ int collected_id[config::block_size_blend];
         // initialize local storage
         float3 color_pixel = make_float3(0.0f);
+        float3 normal_pixel = make_float3(0.0f);
+        float invdepth_pixel = 0.0f;
         float transmittance = 1.0f;
         uint n_processed = 0;
         uint n_processed_and_used = 0;
+        uint n_contrib = 0;
+        float best_weight = 0.0f;
+        float second_best_weight = 0.0f;
+        int best_id = -1;
+        int second_best_id = -1;
         bool done = !inside;
         // collaborative loading and processing
         for (int n_points_remaining = n_points_total, current_fetch_idx = tile_range.x + thread_rank; n_points_remaining > 0; n_points_remaining -= config::block_size_blend, current_fetch_idx += config::block_size_blend) {
             if (__syncthreads_count(done) == config::block_size_blend) break;
             if (current_fetch_idx < tile_range.y) {
                 const uint primitive_idx = instance_primitive_indices[current_fetch_idx];
+                collected_id[thread_rank] = static_cast<int>(primitive_idx);
                 collected_mean2d[thread_rank] = primitive_mean2d[primitive_idx];
                 collected_conic_opacity[thread_rank] = primitive_conic_opacity[primitive_idx];
                 const float3 color = fmaxf(primitive_color[primitive_idx], 0.0f);
                 collected_color[thread_rank] = color;
+                collected_depth[thread_rank] = primitive_depth[primitive_idx];
+                collected_normal[thread_rank] = primitive_normal[primitive_idx];
             }
             block.sync();
             const int current_batch_size = min(config::block_size_blend, n_points_remaining);
@@ -422,6 +456,7 @@ namespace faster_gs::rasterization::kernels::forward {
                 if (j % 32 == 0) {
                     const float4 current_color_transmittance = make_float4(color_pixel, transmittance);
                     bucket_color_transmittance[bucket_offset * config::block_size_blend + thread_rank] = current_color_transmittance;
+                    bucket_normal_invdepth[bucket_offset * config::block_size_blend + thread_rank] = make_float4(normal_pixel, invdepth_pixel);
                     bucket_offset++;
                 }
 
@@ -439,8 +474,23 @@ namespace faster_gs::rasterization::kernels::forward {
                 const float alpha = opacity * gaussian;
                 if (config::original_opacity_interpretation && alpha < config::min_alpha_threshold) continue;
 
+                const float blending_weight = transmittance * alpha;
+                if (blending_weight > best_weight) {
+                    second_best_weight = best_weight;
+                    second_best_id = best_id;
+                    best_weight = blending_weight;
+                    best_id = collected_id[j];
+                }
+                else if (blending_weight > second_best_weight) {
+                    second_best_weight = blending_weight;
+                    second_best_id = collected_id[j];
+                }
+
                 // blend fragment into pixel color
-                color_pixel += transmittance * alpha * collected_color[j];
+                color_pixel += blending_weight * collected_color[j];
+                normal_pixel += blending_weight * collected_normal[j];
+                invdepth_pixel += blending_weight / fmaxf(collected_depth[j], 1e-8f);
+                n_contrib++;
 
                 // update transmittance
                 transmittance *= 1.0f - alpha;
@@ -464,8 +514,17 @@ namespace faster_gs::rasterization::kernels::forward {
             image[pixel_idx] = color_pixel.x;
             image[n_pixels + pixel_idx] = color_pixel.y;
             image[2 * n_pixels + pixel_idx] = color_pixel.z;
+            if (normals_image != nullptr) {
+                normals_image[pixel_idx] = normal_pixel.x;
+                normals_image[n_pixels + pixel_idx] = normal_pixel.y;
+                normals_image[2 * n_pixels + pixel_idx] = normal_pixel.z;
+            }
+            if (invdepth_image != nullptr) invdepth_image[pixel_idx] = invdepth_pixel;
             tile_final_transmittances[pixel_idx] = transmittance;
             tile_n_processed[pixel_idx] = n_processed_and_used;
+            tile_n_contrib[pixel_idx] = n_contrib;
+            tile_main_gaussian_ids[pixel_idx] = best_id;
+            tile_main_gaussian_ids[n_pixels + pixel_idx] = second_best_id;
         }
         // max reduce the number of processed Gaussians per tile
         typedef cub::BlockReduce<uint, config::tile_width, cub::BLOCK_REDUCE_WARP_REDUCTIONS, config::tile_height> BlockReduce;

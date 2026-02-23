@@ -23,6 +23,8 @@ namespace faster_gs::rasterization::kernels::backward {
         const uint* __restrict__ primitive_n_touched_tiles,
         const float2* __restrict__ grad_mean2d,
         const float* __restrict__ grad_conic,
+        const float3* __restrict__ grad_normal,
+        const float* __restrict__ grad_invdepth,
         float3* __restrict__ grad_means,
         float3* __restrict__ grad_scales,
         float4* __restrict__ grad_rotations,
@@ -189,6 +191,8 @@ namespace faster_gs::rasterization::kernels::backward {
 
         // load gradient of 2d mean
         const float2 dL_dmean2d = grad_mean2d[primitive_idx];
+        const float dL_dinvdepth = grad_invdepth != nullptr ? grad_invdepth[primitive_idx] : 0.0f;
+        const float3 dL_dnormal = grad_normal != nullptr ? grad_normal[primitive_idx] : make_float3(0.0f);
 
         // for adaptive density control
         if (densification_info != nullptr) {
@@ -206,6 +210,7 @@ namespace faster_gs::rasterization::kernels::backward {
             j22 * dL_dmean2d.y,
             -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y
         );
+        dL_dmean3d_cam.z -= dL_dinvdepth / fmaxf(depth * depth, 1e-8f);
 
         // add mean3d camera space gradient from J while accounting for clipping
         const bool valid_x = x >= clip_left && x <= clip_right;
@@ -251,7 +256,20 @@ namespace faster_gs::rasterization::kernels::backward {
             2.0f * (RSS.m12 * dL_dcov3d.m13 + RSS.m22 * dL_dcov3d.m23 + RSS.m32 * dL_dcov3d.m33),
             2.0f * (RSS.m13 * dL_dcov3d.m13 + RSS.m23 * dL_dcov3d.m23 + RSS.m33 * dL_dcov3d.m33)
         };
-        const float4 dL_drotation = convert_quaternion_to_rotation_matrix_backward(raw_rotation, dL_dR);
+        float3 normal_local = make_float3(1.0f, 0.0f, 0.0f);
+        if (raw_scale.y < raw_scale.x && raw_scale.y <= raw_scale.z) normal_local = make_float3(0.0f, 1.0f, 0.0f);
+        else if (raw_scale.z < raw_scale.x && raw_scale.z < raw_scale.y) normal_local = make_float3(0.0f, 0.0f, 1.0f);
+        const mat3x3 dL_dR_normal = {
+            dL_dnormal.x * normal_local.x, dL_dnormal.x * normal_local.y, dL_dnormal.x * normal_local.z,
+            dL_dnormal.y * normal_local.x, dL_dnormal.y * normal_local.y, dL_dnormal.y * normal_local.z,
+            dL_dnormal.z * normal_local.x, dL_dnormal.z * normal_local.y, dL_dnormal.z * normal_local.z
+        };
+        const mat3x3 dL_dR_total = {
+            dL_dR.m11 + dL_dR_normal.m11, dL_dR.m12 + dL_dR_normal.m12, dL_dR.m13 + dL_dR_normal.m13,
+            dL_dR.m21 + dL_dR_normal.m21, dL_dR.m22 + dL_dR_normal.m22, dL_dR.m23 + dL_dR_normal.m23,
+            dL_dR.m31 + dL_dR_normal.m31, dL_dR.m32 + dL_dR_normal.m32, dL_dR.m33 + dL_dR_normal.m33
+        };
+        const float4 dL_drotation = convert_quaternion_to_rotation_matrix_backward(raw_rotation, dL_dR_total);
         grad_rotations[primitive_idx] = dL_drotation;
 
     }
@@ -264,18 +282,27 @@ namespace faster_gs::rasterization::kernels::backward {
         const float2* __restrict__ primitive_mean2d,
         const float4* __restrict__ primitive_conic_opacity,
         const float3* __restrict__ primitive_color,
+        const float* __restrict__ primitive_depth,
+        const float3* __restrict__ primitive_normal,
         const float3* __restrict__ bg_color,
         const float* __restrict__ grad_image,
+        const float* __restrict__ grad_normals_image,
+        const float* __restrict__ grad_invdepth_image,
         const float* __restrict__ image,
+        const float* __restrict__ normals_image,
+        const float* __restrict__ invdepth_image,
         const float* __restrict__ tile_final_transmittances,
         const uint* __restrict__ tile_max_n_processed,
         const uint* __restrict__ tile_n_processed,
         const uint* __restrict__ bucket_tile_index,
         const float4* __restrict__ bucket_color_transmittance,
+        const float4* __restrict__ bucket_normal_invdepth,
         float2* __restrict__ grad_mean2d,
         float* __restrict__ grad_conic,
         float* __restrict__ grad_opacity,
         float3* __restrict__ grad_sh_coefficients_0,
+        float3* __restrict__ grad_normal_helper,
+        float* __restrict__ grad_invdepth_helper,
         const uint n_primitives,
         const uint width,
         const uint height,
@@ -304,6 +331,8 @@ namespace faster_gs::rasterization::kernels::backward {
         float3 conic = {0.0f, 0.0f, 0.0f};
         float opacity = 0.0f;
         float3 color = {0.0f, 0.0f, 0.0f};
+        float3 normal = {0.0f, 0.0f, 0.0f};
+        float invdepth = 1.0f;
         float3 color_grad_factor = {0.0f, 0.0f, 0.0f};
         if (valid_primitive) {
             primitive_idx = instance_primitive_indices[instance_idx];
@@ -311,6 +340,8 @@ namespace faster_gs::rasterization::kernels::backward {
             const float4 conic_opacity = primitive_conic_opacity[primitive_idx];
             conic = make_float3(conic_opacity);
             opacity = conic_opacity.w;
+            invdepth = 1.0f / fmaxf(primitive_depth[primitive_idx], 1e-8f);
+            normal = primitive_normal[primitive_idx];
             const float3 color_unclamped = primitive_color[primitive_idx];
             color = fmaxf(color_unclamped, 0.0f);
             if (color_unclamped.x >= 0.0f) color_grad_factor.x = 1.0f;
@@ -327,6 +358,8 @@ namespace faster_gs::rasterization::kernels::backward {
         float3 dL_dconic_accum = {0.0f, 0.0f, 0.0f};
         float dL_dopacity_accum = 0.0f;
         float3 dL_dcolor_accum = {0.0f, 0.0f, 0.0f};
+        float3 dL_dnormal_accum = {0.0f, 0.0f, 0.0f};
+        float dL_dinvdepth_accum = 0.0f;
 
         // tile metadata
         const uint2 tile_coords = {tile_idx % grid_width, tile_idx / grid_width};
@@ -334,14 +367,23 @@ namespace faster_gs::rasterization::kernels::backward {
 
         uint last_contributor;
         float3 color_pixel_after;
+        float3 normal_pixel_after;
+        float invdepth_pixel_after;
         float transmittance;
         float3 grad_color_pixel;
+        float3 grad_normal_pixel;
+        float grad_invdepth_pixel;
         float grad_alpha_common;
+        const bool use_normals = grad_normals_image != nullptr && normals_image != nullptr;
+        const bool use_invdepth = grad_invdepth_image != nullptr && invdepth_image != nullptr;
 
         bucket_color_transmittance += bucket_idx * config::block_size_blend;
+        bucket_normal_invdepth += bucket_idx * config::block_size_blend;
         __shared__ uint collected_last_contributor[32];
         __shared__ float4 collected_color_pixel_after_transmittance[32];
+        __shared__ float4 collected_normal_invdepth_after[32];
         __shared__ float4 collected_grad_info_pixel[32];
+        __shared__ float4 collected_grad_aux_pixel[32];
 
         // iterate over all pixels in the tile
         #pragma unroll
@@ -350,30 +392,60 @@ namespace faster_gs::rasterization::kernels::backward {
                 const uint local_idx = i + lane_idx;
                 if (local_idx < config::block_size_blend) {
                     const float4 color_transmittance = bucket_color_transmittance[local_idx];
+                    const float4 normal_invdepth = bucket_normal_invdepth[local_idx];
                     const uint2 pixel_coords = {start_pixel_coords.x + local_idx % config::tile_width, start_pixel_coords.y + local_idx / config::tile_width};
                     const uint pixel_idx = width * pixel_coords.y + pixel_coords.x;
                     // final values from forward pass before background blend and the respective gradients
-                    float3 color_pixel_w_bg, grad_color_pixel;
+                    float3 color_pixel_w_bg = make_float3(0.0f);
+                    float3 grad_color_pixel_local = make_float3(0.0f);
+                    float3 normal_pixel = make_float3(0.0f);
+                    float3 grad_normal_pixel_local = make_float3(0.0f);
+                    float invdepth_pixel = 0.0f;
+                    float grad_invdepth_pixel_local = 0.0f;
                     if (pixel_coords.x < width && pixel_coords.y < height) {
                         color_pixel_w_bg = make_float3(
                             image[pixel_idx],
                             image[n_pixels + pixel_idx],
                             image[2 * n_pixels + pixel_idx]
                         );
-                        grad_color_pixel = make_float3(
+                        grad_color_pixel_local = make_float3(
                             grad_image[pixel_idx],
                             grad_image[n_pixels + pixel_idx],
                             grad_image[2 * n_pixels + pixel_idx]
                         );
+                        if (use_normals) {
+                            normal_pixel = make_float3(
+                                normals_image[pixel_idx],
+                                normals_image[n_pixels + pixel_idx],
+                                normals_image[2 * n_pixels + pixel_idx]
+                            );
+                            grad_normal_pixel_local = make_float3(
+                                grad_normals_image[pixel_idx],
+                                grad_normals_image[n_pixels + pixel_idx],
+                                grad_normals_image[2 * n_pixels + pixel_idx]
+                            );
+                        }
+                        if (use_invdepth) {
+                            invdepth_pixel = invdepth_image[pixel_idx];
+                            grad_invdepth_pixel_local = grad_invdepth_image[pixel_idx];
+                        }
                     }
                     const float final_transmittance = tile_final_transmittances[pixel_idx];
                     collected_color_pixel_after_transmittance[lane_idx] = make_float4(
                         color_pixel_w_bg - final_transmittance * background - make_float3(color_transmittance),
                         color_transmittance.w
                     );
+                    collected_normal_invdepth_after[lane_idx] = make_float4(
+                        normal_pixel - make_float3(normal_invdepth),
+                        invdepth_pixel - normal_invdepth.w
+                    );
                     collected_grad_info_pixel[lane_idx] = make_float4(
-                        grad_color_pixel,
-                        final_transmittance * -dot(grad_color_pixel, background)
+                        grad_color_pixel_local,
+                        final_transmittance * -dot(grad_color_pixel_local, background)
+                    );
+                    collected_grad_aux_pixel[lane_idx] = make_float4(
+                        grad_normal_pixel_local,
+                        grad_invdepth_pixel_local
                     );
                     collected_last_contributor[lane_idx] = tile_n_processed[pixel_idx];
                 }
@@ -385,10 +457,18 @@ namespace faster_gs::rasterization::kernels::backward {
                 color_pixel_after.x = warp.shfl_up(color_pixel_after.x, 1);
                 color_pixel_after.y = warp.shfl_up(color_pixel_after.y, 1);
                 color_pixel_after.z = warp.shfl_up(color_pixel_after.z, 1);
+                normal_pixel_after.x = warp.shfl_up(normal_pixel_after.x, 1);
+                normal_pixel_after.y = warp.shfl_up(normal_pixel_after.y, 1);
+                normal_pixel_after.z = warp.shfl_up(normal_pixel_after.z, 1);
+                invdepth_pixel_after = warp.shfl_up(invdepth_pixel_after, 1);
                 transmittance = warp.shfl_up(transmittance, 1);
                 grad_color_pixel.x = warp.shfl_up(grad_color_pixel.x, 1);
                 grad_color_pixel.y = warp.shfl_up(grad_color_pixel.y, 1);
                 grad_color_pixel.z = warp.shfl_up(grad_color_pixel.z, 1);
+                grad_normal_pixel.x = warp.shfl_up(grad_normal_pixel.x, 1);
+                grad_normal_pixel.y = warp.shfl_up(grad_normal_pixel.y, 1);
+                grad_normal_pixel.z = warp.shfl_up(grad_normal_pixel.z, 1);
+                grad_invdepth_pixel = warp.shfl_up(grad_invdepth_pixel, 1);
                 grad_alpha_common = warp.shfl_up(grad_alpha_common, 1);
             }
 
@@ -404,9 +484,15 @@ namespace faster_gs::rasterization::kernels::backward {
                 const float4 color_pixel_after_transmittance = collected_color_pixel_after_transmittance[current_shmem_index];
                 color_pixel_after = make_float3(color_pixel_after_transmittance);
                 transmittance = color_pixel_after_transmittance.w;
+                const float4 normal_invdepth_after = collected_normal_invdepth_after[current_shmem_index];
+                normal_pixel_after = make_float3(normal_invdepth_after);
+                invdepth_pixel_after = normal_invdepth_after.w;
                 const float4 grad_info_pixel = collected_grad_info_pixel[current_shmem_index];
                 grad_color_pixel = make_float3(grad_info_pixel);
                 grad_alpha_common = grad_info_pixel.w;
+                const float4 grad_aux_pixel = collected_grad_aux_pixel[current_shmem_index];
+                grad_normal_pixel = make_float3(grad_aux_pixel);
+                grad_invdepth_pixel = grad_aux_pixel.w;
             }
 
             const bool skip = !valid_primitive || !valid_pixel || idx < 0 || idx >= config::block_size_blend || tile_primitive_idx >= last_contributor;
@@ -425,15 +511,21 @@ namespace faster_gs::rasterization::kernels::backward {
             // color gradient
             const float3 dL_dcolor = blending_weight * grad_color_pixel * color_grad_factor;
             dL_dcolor_accum += dL_dcolor;
+            dL_dnormal_accum += blending_weight * grad_normal_pixel;
+            dL_dinvdepth_accum += blending_weight * grad_invdepth_pixel;
 
             color_pixel_after -= blending_weight * color;
+            normal_pixel_after -= blending_weight * normal;
+            invdepth_pixel_after -= blending_weight * invdepth;
 
             // alpha gradient
             const float one_minus_alpha = 1.0f - alpha;
             const float one_minus_alpha_rcp = 1.0f / fmaxf(one_minus_alpha, config::one_minus_alpha_eps);
             const float dL_dalpha_from_color = dot(transmittance * color - color_pixel_after * one_minus_alpha_rcp, grad_color_pixel);
+            const float dL_dalpha_from_normal = dot(transmittance * normal - normal_pixel_after * one_minus_alpha_rcp, grad_normal_pixel);
+            const float dL_dalpha_from_invdepth = (transmittance * invdepth - invdepth_pixel_after * one_minus_alpha_rcp) * grad_invdepth_pixel;
             const float dL_dalpha_from_alpha = grad_alpha_common * one_minus_alpha_rcp;
-            const float dL_dalpha = dL_dalpha_from_color + dL_dalpha_from_alpha;
+            const float dL_dalpha = dL_dalpha_from_color + dL_dalpha_from_normal + dL_dalpha_from_invdepth + dL_dalpha_from_alpha;
             // opacity gradient
             const float dL_dopacity = gaussian * dL_dalpha;
             dL_dopacity_accum += dL_dopacity;
@@ -467,6 +559,12 @@ namespace faster_gs::rasterization::kernels::backward {
             atomicAdd(&grad_sh_coefficients_0[primitive_idx].x, dL_dcolor_accum.x);
             atomicAdd(&grad_sh_coefficients_0[primitive_idx].y, dL_dcolor_accum.y);
             atomicAdd(&grad_sh_coefficients_0[primitive_idx].z, dL_dcolor_accum.z);
+            if (grad_normal_helper != nullptr) {
+                atomicAdd(&grad_normal_helper[primitive_idx].x, dL_dnormal_accum.x);
+                atomicAdd(&grad_normal_helper[primitive_idx].y, dL_dnormal_accum.y);
+                atomicAdd(&grad_normal_helper[primitive_idx].z, dL_dnormal_accum.z);
+            }
+            if (grad_invdepth_helper != nullptr) atomicAdd(&grad_invdepth_helper[primitive_idx], dL_dinvdepth_accum);
         }
     }
 
